@@ -10,23 +10,43 @@ async function boot(){const {data:{user:u}}=await db.auth.getUser();user=u;if(!u
 window.addEventListener('staff-page-opened',e=>{if(e.detail?.page==='orders'&&user)refresh();if(e.detail?.page==='treasury'&&user)loadShifts()});async function refresh(alert=false){if(!user)return;const {data,error}=await db.from('orders').select('*,order_items(*)').order('created_at',{ascending:false}).limit(120);if(error){notify('تعذر تحميل الطلبات: '+error.message,true);return}const next=(data||[]).filter(o=>o.status!=='cancelled');if(alert){const fresh=next.filter(o=>o.status==='pending'&&!lastIds.has(o.id));const ready=next.filter(o=>o.status==='ready'&&lastStatuses.has(o.id)&&lastStatuses.get(o.id)!=='ready');if(fresh.length)staffAlert('طلب جديد',fresh.map(o=>'#'+(o.daily_number??o.order_number)).join('، '),'new');if(ready.length)staffAlert('طلب جاهز للاستلام',ready.map(o=>'#'+(o.daily_number??o.order_number)).join('، '),'ready');const cancelled=(data||[]).filter(o=>o.status==='cancelled'&&lastStatuses.has(o.id));if(cancelled.length)staffAlert('طلب اتلغى',cancelled.map(o=>'#'+(o.daily_number??o.order_number)).join('، '),'cancel');const changed=next.filter(o=>lastStatuses.has(o.id)&&lastStatuses.get(o.id)!==o.status&&o.status!=='ready');if(changed.length)staffAlert('تحديث حالة طلب',changed.map(o=>'#'+(o.daily_number??o.order_number)+' — '+({preparing:'بيتحضر',completed:'اتسلّم',accepted:'اتقبل'}[o.status]||o.status)).join('، '),'change')}orders=next;lastIds=new Set(next.map(o=>o.id));lastStatuses=new Map((data||[]).map(o=>[o.id,o.status]));renderOrders();await Promise.all([loadMaterials(),loadShifts(),loadProfiles()]);}
 function staffAlert(title,body,kind){beep(kind);notify(title+' — '+body);if('Notification' in window&&Notification.permission==='granted')try{new Notification('PICK & OUT — '+title,{body,tag:'pickout-'+kind+'-'+body})}catch(e){}}
 async function showPickupTrackingQr(orderId,button) {
-  const popup = window.open('','_blank');
-  if (!popup) return notifyPickupQr('اسمح بالنوافذ المنبثقة لعرض كود التتبّع');
-  popup.opener = null;
   button.disabled = true;
   try {
-    const {data:token,error} = await db.rpc('pickup_tracker_issue',{p_order_id:orderId});
+    const {data:code,error} = await db.rpc('pickup_tracker_issue_code',{p_order_id:orderId});
     if (error) throw error;
-    if (!token) throw new Error('الكود متاح للطلبات المسجلة خلال آخر ٤٨ ساعة.');
-    const link = new URL('https://pick-out-order-status.localhotel16.chatgpt.site/');
-    link.hash = new URLSearchParams({token,counter:'1'}).toString();
-    if (!popup.closed) popup.location.replace(link.href);
-  } catch (e) {
-    if (!popup.closed) popup.close();
+    if (!/^\d{10}$/.test(code || '')) throw new Error('رقم المتابعة متاح للطلبات المسجلة خلال آخر ٤٨ ساعة.');
+    const dialog = document.createElement('dialog');
+    dialog.style.cssText = 'max-width:min(26rem,90vw);border-radius:1rem;padding:1.5rem';
+    dialog.dir = 'rtl';
+    const title = document.createElement('h2');
+    title.textContent = 'رقم المتابعة للعميل';
+    const field = document.createElement('input');
+    field.readOnly = true;
+    field.dir = 'ltr';
+    field.value = code;
+    field.setAttribute('aria-label','رقم المتابعة');
+    field.style.cssText = 'display:block;font:700 1.5rem monospace;width:100%;padding:.5rem;margin:.8rem 0';
+    field.addEventListener('focus',()=>field.select());
+    const notice = document.createElement('p');
+    notice.textContent = 'ادي الرقم للعميل عشان يكتبه بعد ما يمسح QR الترابيزة.';
+    const print = document.createElement('a');
+    print.href = 'https://pick-out-order-status.localhotel16.chatgpt.site/#print';
+    print.target = '_blank';
+    print.rel = 'noopener';
+    print.textContent = 'اطبع QR الترابيزات';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = 'تم';
+    close.style.marginInlineStart = '1rem';
+    close.onclick = () => dialog.close();
+    dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+    dialog.append(title,field,notice,print,close);
+    document.body.append(dialog);
+    dialog.showModal();
+    field.select();
+  } catch(e) {
     notifyPickupQr(e.message);
-  } finally {
-    button.disabled = false;
-  }
+  } finally { button.disabled = false; }
 }
 function notifyPickupQr(message){notify(message,true)}
 document.addEventListener('click',event=>{
@@ -35,7 +55,7 @@ document.addEventListener('click',event=>{
 });
 function renderOrders(){const pending=orders.filter(o=>o.status==='pending').length,preparing=orders.filter(o=>['accepted','preparing'].includes(o.status)).length,ready=orders.filter(o=>o.status==='ready').length;$('newCount').textContent=pending;$('prepCount').textContent=preparing;$('readyCount').textContent=ready;$('staffBadge').textContent='طلبات جديدة: '+pending;
 const paid=orders.filter(o=>o.payment_status==='paid'&&o.status!=='cancelled');$('staffSales').textContent=money(paid.reduce((a,o)=>a+Number(o.total||0),0));
-const stateName={pending:'جديد',accepted:'جديد',preparing:'بيتحضر',ready:'جاهز',completed:'اتسلّم',cancelled:'ملغي'};const html=orders.length?orders.map(o=>'<article class="order" data-id="'+escape(o.id)+'"><strong>#'+escape((o.daily_number??o.order_number))+' — '+escape(o.customer_name||'عميل')+'</strong><div>'+escape(o.order_items?.map(i=>i.product_name+' ×'+i.quantity).join('، ')||'بدون أصناف')+'</div><div class="line"><span>'+escape(stateName[o.status]||o.status)+'</span><b>'+money(o.total)+'</b></div><div class="muted">منذ <span class="elapsed" data-time="'+escape(o.created_at)+'"></span> · '+escape(o.payment_method||'غير محدد')+'</div><div class="receipt-actions"><button class="action" data-act="'+(['pending','accepted'].includes(o.status)?'start-prep':'next')+'" data-id="'+escape(o.id)+'" '+(['completed','cancelled'].includes(o.status)?'disabled':'')+'>'+(['pending','accepted'].includes(o.status)?'☕ بدء التحضير + طباعة تذكرة الباريستا':(o.status==='preparing'?'جاهز':o.status==='ready'?'اتسلّم':'تم التسليم'))+'</button><button class="action ghost" data-act="print" data-id="'+escape(o.id)+'">طباعة عميل</button><button class="action ghost" data-act="kitchen" data-id="'+escape(o.id)+'">تذكرة تحضير</button>'+(!['completed','cancelled'].includes(o.status)?'<button type="button" class="action ghost" data-pickup-qr="'+escape(o.id)+'">QR متابعة الطلب</button>':'')+(admin()&& !['completed','cancelled'].includes(o.status)?'<button class="action ghost" data-act="cancel" data-id="'+escape(o.id)+'">إلغاء</button>':'')+'</div></article>').join(''):'<div class="empty">لا توجد طلبات حاليًا</div>';
+const stateName={pending:'جديد',accepted:'جديد',preparing:'بيتحضر',ready:'جاهز',completed:'اتسلّم',cancelled:'ملغي'};const html=orders.length?orders.map(o=>'<article class="order" data-id="'+escape(o.id)+'"><strong>#'+escape((o.daily_number??o.order_number))+' — '+escape(o.customer_name||'عميل')+'</strong><div>'+escape(o.order_items?.map(i=>i.product_name+' ×'+i.quantity).join('، ')||'بدون أصناف')+'</div><div class="line"><span>'+escape(stateName[o.status]||o.status)+'</span><b>'+money(o.total)+'</b></div><div class="muted">منذ <span class="elapsed" data-time="'+escape(o.created_at)+'"></span> · '+escape(o.payment_method||'غير محدد')+'</div><div class="receipt-actions"><button class="action" data-act="'+(['pending','accepted'].includes(o.status)?'start-prep':'next')+'" data-id="'+escape(o.id)+'" '+(['completed','cancelled'].includes(o.status)?'disabled':'')+'>'+(['pending','accepted'].includes(o.status)?'☕ بدء التحضير + طباعة تذكرة الباريستا':(o.status==='preparing'?'جاهز':o.status==='ready'?'اتسلّم':'تم التسليم'))+'</button><button class="action ghost" data-act="print" data-id="'+escape(o.id)+'">طباعة عميل</button><button class="action ghost" data-act="kitchen" data-id="'+escape(o.id)+'">تذكرة تحضير</button>'+(!['completed','cancelled'].includes(o.status)?'<button type="button" class="action ghost" data-pickup-qr="'+escape(o.id)+'">رقم المتابعة</button>':'')+(admin()&& !['completed','cancelled'].includes(o.status)?'<button class="action ghost" data-act="cancel" data-id="'+escape(o.id)+'">إلغاء</button>':'')+'</div></article>').join(''):'<div class="empty">لا توجد طلبات حاليًا</div>';
 $('liveOrders').innerHTML=html;$('recentOrders').innerHTML=html;renderTimers()}
 function renderTimers(){document.querySelectorAll('.elapsed').forEach(e=>{const m=Math.max(0,Math.floor((Date.now()-new Date(e.dataset.time).getTime())/60000));e.textContent=m+' دقيقة';e.style.color=m>=15?'#ff9b7c':''})}
 async function changeOrder(id,action,printWindow=null){const o=orders.find(x=>x.id===id);if(!o)return;const sequence=['pending','accepted','preparing','ready','completed'];let status=action==='cancel'?'cancelled':action==='start-prep'?'preparing':sequence[sequence.indexOf(o.status)+1];if(!status)return;if(status==='cancelled'&&!admin())return notify('الإلغاء للمدير فقط',true);if(status==='cancelled'&&!confirm('إزالة الطلب من قوائم التشغيل؟ سيتم الاحتفاظ بسجل الطلب للمراجعة، ولن يتم رد أي مبلغ تلقائيًا.'))return;const {error}=await db.from('orders').update({status}).eq('id',id).eq('status',o.status);if(error){if(printWindow&&!printWindow.closed)printWindow.close();return notify(error.message,true)}if(status==='cancelled'&&o.payment_status==='paid'){const {error:voidError}=await db.rpc('staff_void_account_order',{p_order_id:id,p_reason:'إلغاء الطلب من شاشة التشغيل بواسطة المدير'});if(voidError)notify('تم إلغاء الطلب لكن استبعاده من الحسابات يحتاج مراجعة: '+voidError.message,true)}if(action==='start-prep'){printOrder({...o,status:'preparing'},true,printWindow,true);notify('بدأ التحضير واتفتحت طباعة تذكرة الباريستا')}else notify('تم تحديث حالة الطلب');await refresh()}
